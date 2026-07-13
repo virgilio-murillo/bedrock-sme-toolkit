@@ -164,12 +164,10 @@
                         { name: 'filename', weight: 0.1 }
                     ],
                     threshold: 0.45,
-                    distance: 5000,
-                    minMatchCharLength: 2,      // FIX: was 3, now handles "KB", "S3", "5x"
+                    minMatchCharLength: 2,      // Handles "KB", "S3", "5x"
                     includeScore: true,
-                    includeMatches: true,
                     ignoreLocation: true,
-                    useExtendedSearch: true,
+                    useExtendedSearch: true,     // Only used in exact mode
                 });
             })
             .catch(err => {
@@ -214,8 +212,10 @@
                 const extendedQuery = terms.map(t => `'${t}`).join(' ');
                 results = fuse.search(extendedQuery, { limit: 30 });
             } else {
-                // Fuzzy search: slower but typo-tolerant
-                results = fuse.search(query, { limit: 30 });
+                // Fuzzy search: escape extended search operators to prevent hijacking
+                // Characters !'^= have special meaning in extended search mode
+                const safeQuery = query.replace(/[!'^=]/g, ' ').replace(/\s+/g, ' ').trim();
+                results = fuse.search(safeQuery, { limit: 30 });
             }
 
             const elapsed = (performance.now() - t0).toFixed(0);
@@ -284,10 +284,20 @@
         function highlightMatches(text, query) {
             const terms = query.split(/\s+/).filter(t => t.length > 1);
             let result = escapeHtml(text);
+            
+            // Use a placeholder approach to avoid highlighting inside <mark> tags or entities
+            const placeholders = [];
             for (const term of terms) {
                 const regex = new RegExp(`(${escapeRegex(term)})`, 'gi');
-                result = result.replace(regex, '<mark>$1</mark>');
+                result = result.replace(regex, (match) => {
+                    const idx = placeholders.length;
+                    placeholders.push(match);
+                    return `\x00${idx}\x00`;
+                });
             }
+            // Replace placeholders with actual mark tags
+            result = result.replace(/\x00(\d+)\x00/g, (_, idx) => `<mark>${placeholders[parseInt(idx)]}</mark>`);
+            
             return result;
         }
 

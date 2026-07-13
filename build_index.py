@@ -8,6 +8,7 @@ Usage: python3 build_index.py
 """
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -87,8 +88,11 @@ def main():
     seen_urls = set()  # Deduplicate by URL
     skipped = 0
     
-    # Index ALL .md files in the project (except excluded dirs)
-    for md_file in sorted(BASE_DIR.rglob('*.md')):
+    # Process docs/ FIRST (fuller, fresher) then numbered dirs (curated but may be stale)
+    all_md = list(BASE_DIR.rglob('*.md'))
+    all_md.sort(key=lambda p: (0 if 'docs' in p.relative_to(BASE_DIR).parts else 1, p))
+    
+    for md_file in all_md:
         if not should_index(md_file):
             continue
         
@@ -121,10 +125,20 @@ def main():
         }
         index.append(entry)
     
-    # Write the index
+    # Write the index atomically (temp + rename)
+    import tempfile
     output = BASE_DIR / 'search_index.json'
-    with open(output, 'w', encoding='utf-8') as f:
-        json.dump(index, f, ensure_ascii=False)
+    fd, tmp_path = tempfile.mkstemp(dir=str(output.parent), suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(index, f, ensure_ascii=False)
+        os.replace(tmp_path, str(output))
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     
     # Stats
     total_chars = sum(len(e['content']) for e in index)

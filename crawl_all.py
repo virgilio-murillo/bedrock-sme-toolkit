@@ -172,7 +172,17 @@ def download_page(url: str) -> tuple:
             html = resp.read().decode('utf-8', errors='replace')
 
         links = extract_links(html, url)
-        markdown = h2t.handle(html)
+
+        # Extract main content area to avoid nav/sidebar/footer noise
+        main_match = re.search(r'<main[^>]*>(.*?)</main>', html, re.DOTALL)
+        if main_match:
+            content_html = main_match.group(1)
+        else:
+            # Fallback: try AWS-specific content div
+            content_match = re.search(r'<div\s+id="main-col-body"[^>]*>(.*?)</div>\s*</div>', html, re.DOTALL)
+            content_html = content_match.group(1) if content_match else html
+
+        markdown = h2t.handle(content_html)
         markdown = re.sub(r'\n{4,}', '\n\n\n', markdown)
 
         return html, markdown, links
@@ -298,14 +308,20 @@ def run_refresh():
 
         time.sleep(0.5)
 
-    # Download newly discovered pages
+    # Download newly discovered pages (with recursive link discovery)
     if new_discovered:
         print(f"\n🆕 Discovered {len(new_discovered)} new pages. Downloading...", flush=True)
-        for i, url in enumerate(new_discovered, 1):
+        download_queue = list(new_discovered)
+        downloaded_new = 0
+        while download_queue:
+            url = download_queue.pop(0)
+            if url in manifest:
+                continue
+            downloaded_new += 1
             filepath = url_to_filepath(url)
-            print(f"  [NEW {i}/{len(new_discovered)}] {filepath.name}...", end=" ", flush=True)
+            print(f"  [NEW {downloaded_new}] {filepath.name}...", end=" ", flush=True)
 
-            _, markdown, _ = download_page(url)
+            _, markdown, page_links = download_page(url)
             if markdown.startswith("ERROR:"):
                 print(f"❌ {markdown[:50]}", flush=True)
             else:
@@ -318,7 +334,15 @@ def run_refresh():
                     'filepath': str(filepath.relative_to(BASE_DIR)),
                 }
                 print(f"✅ ({len(markdown):,} chars)", flush=True)
+                # Discover deeper links from new pages
+                for link in page_links:
+                    if link not in manifest and link not in download_queue:
+                        download_queue.append(link)
             time.sleep(0.6)
+
+            # Periodic save
+            if downloaded_new % 50 == 0:
+                save_manifest(manifest)
 
     save_manifest(manifest)
 
