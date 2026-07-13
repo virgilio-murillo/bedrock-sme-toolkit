@@ -8,7 +8,7 @@ Supports incremental refresh via content hashing.
 Usage:
     python3 crawl_all.py              # Full crawl (discover + download all)
     python3 crawl_all.py --resume     # Resume an interrupted crawl
-    python3 crawl_all.py --refresh    # Re-download changed pages only
+    python3 crawl_all.py --refresh    # Re-download changed pages + discover new ones
 
 Requirements:
     pip install html2text
@@ -20,6 +20,7 @@ import time
 import re
 import json
 import hashlib
+import tempfile
 import urllib.request
 import urllib.parse
 from pathlib import Path
@@ -50,7 +51,7 @@ h2t.unicode_snob = True
 
 # Starting URLs for recursive discovery
 SEED_URLS = [
-    "https://docs.aws.amazon.com/bedrock/latest/userguide/",
+    "https://docs.aws.amazon.com/bedrock/latest/userguide/what-is-bedrock.html",
     "https://docs.aws.amazon.com/bedrock/latest/userguide/agents.html",
     "https://docs.aws.amazon.com/bedrock/latest/userguide/knowledge-base.html",
     "https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails.html",
@@ -107,27 +108,42 @@ def should_crawl(url: str) -> bool:
 
 
 def url_to_filepath(url: str) -> Path:
-    """Convert a URL to a local file path."""
+    """Convert a URL to a local file path. Handles collisions and trailing slashes."""
     parsed = urllib.parse.urlparse(url)
     path = parsed.path.strip('/')
 
-    if '/APIReference/' in url:
-        category = "api-reference"
-    elif '/nova/' in url:
-        category = "nova"
-    elif '/claude-platform/' in url:
-        category = "claude-platform"
-    elif '/userguide/' in url:
-        category = "userguide"
-    else:
-        category = "other"
+    # Determine category and extract relative path after the category marker
+    category = "other"
+    relative = ""
+    markers = {
+        '/APIReference/': 'api-reference',
+        '/nova/latest/userguide/': 'nova',
+        '/claude-platform/latest/userguide/': 'claude-platform',
+        '/bedrock/latest/userguide/': 'userguide',
+    }
 
-    filename = path.split('/')[-1]
-    if not filename or filename == '/':
-        filename = "index.html"
-    filename = filename.replace('.html', '.md')
+    for marker, cat in markers.items():
+        if marker in '/' + path:
+            idx = ('/' + path).find(marker)
+            relative = ('/' + path)[idx + len(marker):]
+            category = cat
+            break
 
-    return OUTPUT_DIR / category / filename
+    if not relative:
+        relative = path.split('/')[-1]
+
+    # FIX: Handle trailing slash (directory URLs) → index.md
+    relative = relative.strip('/')
+    if not relative:
+        relative = "index"
+
+    # FIX: Ensure .md extension
+    if relative.endswith('.html'):
+        relative = relative[:-5] + '.md'
+    elif not relative.endswith('.md'):
+        relative = relative + '.md'
+
+    return OUTPUT_DIR / category / relative
 
 
 def extract_links(html: str, base_url: str) -> list:
@@ -169,42 +185,63 @@ def content_hash(text: str) -> str:
     return hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]
 
 
-def load_manifest() -> dict:
-    """Load the content manifest."""
-    if MANIFEST_FILE.exists():
-        with open(MANIFEST_FILE) as f:
+def atomic_json_write(filepath: Path, data):
+    """Write JSON atomically using temp file + rename."""
+    filepath.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=filepath.parent, suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, filepath)
+    except Exception:
+        # Clean up temp file on failure
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def load_json_safe(filepath: Path, default=None):
+    """Load JSON with error recovery."""
+    if not filepath.exists():
+        return default if default is not None else {}
+    try:
+        with open(filepath) as f:
             return json.load(f)
-    return {}
+    except (json.JSONDecodeError, ValueError) as e:
+        print(f"  ⚠️  Corrupt {filepath.name}, starting fresh: {e}", flush=True)
+        # Backup the corrupt file
+        backup = filepath.with_suffix('.corrupt')
+        filepath.rename(backup)
+        return default if default is not None else {}
+
+
+def load_manifest() -> dict:
+    return load_json_safe(MANIFEST_FILE, {})
 
 
 def save_manifest(manifest: dict):
-    """Save the content manifest."""
-    with open(MANIFEST_FILE, 'w') as f:
-        json.dump(manifest, f, indent=2)
+    atomic_json_write(MANIFEST_FILE, manifest)
 
 
-def save_state(visited: set, queue: deque, errors: list):
-    """Save crawl state for resume."""
+def save_state(visited: set, queue_set: set, errors: list):
+    """Save crawl state atomically."""
     state = {
         'visited': list(visited),
-        'queue': list(queue),
+        'queue': list(queue_set),
         'errors': errors,
     }
-    with open(STATE_FILE, 'w') as f:
-        json.dump(state, f)
+    atomic_json_write(STATE_FILE, state)
 
 
 def load_state() -> tuple:
-    """Load previous crawl state."""
-    if STATE_FILE.exists():
-        with open(STATE_FILE) as f:
-            state = json.load(f)
-        return set(state['visited']), deque(state['queue']), state['errors']
-    return set(), deque(), []
+    state = load_json_safe(STATE_FILE, {'visited': [], 'queue': [], 'errors': []})
+    return set(state.get('visited', [])), set(state.get('queue', [])), state.get('errors', [])
 
 
 def run_refresh():
-    """Refresh mode: re-download known pages, detect changes."""
+    """Refresh mode: re-download known pages, detect changes, discover new pages."""
     manifest = load_manifest()
     if not manifest:
         print("❌ No manifest found. Run a full crawl first: python3 crawl_all.py")
@@ -215,6 +252,7 @@ def run_refresh():
     updated = 0
     unchanged = 0
     errors = 0
+    new_discovered = set()
 
     print(f"🔄 Refreshing {total} known pages...", flush=True)
     print(f"{'='*60}", flush=True)
@@ -233,7 +271,6 @@ def run_refresh():
         else:
             new_hash = content_hash(markdown)
             if new_hash != old_hash:
-                # Content changed — update
                 filepath.parent.mkdir(parents=True, exist_ok=True)
                 header = f"---\nsource_url: {url}\n---\n\n"
                 filepath.write_text(header + markdown, encoding='utf-8')
@@ -248,32 +285,62 @@ def run_refresh():
                 unchanged += 1
                 print(f"✓ unchanged", flush=True)
 
-        # Save manifest periodically
+            # FIX: Discover new pages from updated/existing content
+            for link in new_links:
+                if link not in manifest:
+                    new_discovered.add(link)
+
         if i % 100 == 0:
             save_manifest(manifest)
 
         time.sleep(0.5)
+
+    # Download newly discovered pages
+    if new_discovered:
+        print(f"\n🆕 Discovered {len(new_discovered)} new pages. Downloading...", flush=True)
+        for i, url in enumerate(new_discovered, 1):
+            filepath = url_to_filepath(url)
+            print(f"  [NEW {i}/{len(new_discovered)}] {filepath.name}...", end=" ", flush=True)
+
+            _, markdown, _ = download_page(url)
+            if markdown.startswith("ERROR:"):
+                print(f"❌ {markdown[:50]}", flush=True)
+            else:
+                filepath.parent.mkdir(parents=True, exist_ok=True)
+                header = f"---\nsource_url: {url}\n---\n\n"
+                filepath.write_text(header + markdown, encoding='utf-8')
+                manifest[url] = {
+                    'hash': content_hash(markdown),
+                    'last_downloaded': time.strftime('%Y-%m-%dT%H:%M:%SZ'),
+                    'filepath': str(filepath.relative_to(BASE_DIR)),
+                }
+                print(f"✅ ({len(markdown):,} chars)", flush=True)
+            time.sleep(0.6)
 
     save_manifest(manifest)
 
     print(f"\n{'='*60}", flush=True)
     print(f"📝 Updated: {updated}", flush=True)
     print(f"✓  Unchanged: {unchanged}", flush=True)
+    print(f"🆕 New pages: {len(new_discovered)}", flush=True)
     print(f"❌ Errors: {errors}", flush=True)
     print(f"\n💡 Run 'python3 build_index.py' to rebuild the search index.", flush=True)
 
 
 def run_crawl():
     """Full crawl mode: discover and download all pages."""
-    # Initialize or resume
     if RESUME and STATE_FILE.exists():
-        visited, queue, errors = load_state()
+        visited, queue_set, errors = load_state()
+        queue = deque(queue_set)
         print(f"📂 Resuming: {len(visited)} visited, {len(queue)} in queue", flush=True)
     else:
         visited = set()
         queue = deque(SEED_URLS)
         errors = []
         print(f"🆕 Starting fresh crawl with {len(SEED_URLS)} seed URLs", flush=True)
+
+    # FIX: Use a set for O(1) queue membership checks
+    queued = set(queue)
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     for subdir in ["userguide", "api-reference", "nova", "claude-platform", "other"]:
@@ -287,6 +354,7 @@ def run_crawl():
 
     while queue:
         url = queue.popleft()
+        queued.discard(url)
 
         if url in visited:
             continue
@@ -296,7 +364,7 @@ def run_crawl():
 
         filepath = url_to_filepath(url)
 
-        # Resume: skip existing files
+        # Resume: skip existing files with content
         if RESUME and filepath.exists() and filepath.stat().st_size > 200:
             print(f"  [{total_downloaded}/{discovered_total}] ⏭️  {filepath.name}", flush=True)
             continue
@@ -309,37 +377,36 @@ def run_crawl():
             print(f"❌ {markdown[:60]}", flush=True)
             errors.append({'url': url, 'error': markdown})
         else:
-            # Save the file
             filepath.parent.mkdir(parents=True, exist_ok=True)
             header = f"---\nsource_url: {url}\n---\n\n"
             filepath.write_text(header + markdown, encoding='utf-8')
 
-            # Update manifest
             manifest[url] = {
                 'hash': content_hash(markdown),
                 'last_downloaded': time.strftime('%Y-%m-%dT%H:%M:%SZ'),
                 'filepath': str(filepath.relative_to(BASE_DIR)),
             }
 
-            # Discover new links
-            new_links = [l for l in links if l not in visited and l not in queue]
+            # FIX: O(1) membership check with set
+            new_links = [l for l in links if l not in visited and l not in queued]
             for link in new_links:
                 queue.append(link)
+                queued.add(link)
             discovered_total += len(new_links)
 
             chars = len(markdown)
             print(f"✅ ({chars:,} chars, +{len(new_links)} links)", flush=True)
 
-        # Save state periodically
+        # Save state periodically (atomic)
         if total_downloaded % 50 == 0:
-            save_state(visited, queue, errors)
+            save_state(visited, queued, errors)
             save_manifest(manifest)
             print(f"  💾 State saved ({len(visited)} visited, {len(queue)} remaining)", flush=True)
 
         time.sleep(0.6)
 
     # Final save
-    save_state(visited, queue, errors)
+    save_state(visited, queued, errors)
     save_manifest(manifest)
 
     print(f"\n{'='*60}", flush=True)

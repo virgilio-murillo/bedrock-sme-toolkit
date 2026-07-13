@@ -243,9 +243,9 @@
                     <div class="result-item">
                         <div class="result-header">
                             <span class="result-title">${escapeHtml(item.title)}</span>
-                            <span class="result-section">${item.section}</span>
+                            <span class="result-section">${escapeHtml(item.section)}</span>
                         </div>
-                        <a class="result-url" href="${item.url}" target="_blank">${item.url}</a>
+                        <a class="result-url" href="${sanitizeUrl(item.url)}" target="_blank">${escapeHtml(item.url)}</a>
                         <div class="result-snippet">${highlightMatches(snippet, query)}</div>
                         <div style="display:flex; gap:8px; align-items:center; margin-top:6px;">
                             <button class="expand-btn" onclick="toggleFull(${idx})">Show full document</button>
@@ -297,9 +297,17 @@
         }
 
         function escapeHtml(text) {
+            if (text == null) return '';
             const div = document.createElement('div');
-            div.textContent = text;
+            div.textContent = String(text);
             return div.innerHTML;
+        }
+
+        function sanitizeUrl(url) {
+            if (!url) return '#';
+            // Only allow http/https URLs
+            if (/^https?:\/\//i.test(url)) return escapeHtml(url);
+            return '#';
         }
 
         function escapeRegex(string) {

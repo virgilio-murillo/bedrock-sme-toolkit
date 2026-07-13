@@ -54,7 +54,15 @@ def clean_content(content: str) -> str:
 def get_section(filepath: Path) -> str:
     """Determine the section from the file path."""
     rel = filepath.relative_to(BASE_DIR)
-    return rel.parts[0] if len(rel.parts) > 1 else "general"
+    parts = rel.parts
+    # For docs/userguide/foo.md → "userguide"
+    # For docs/api-reference/foo.md → "api-reference"
+    # For 01-endpoints-and-apis/foo.md → "01-endpoints-and-apis"
+    if len(parts) >= 2 and parts[0] == "docs":
+        return parts[1]  # Return the subdirectory under docs/
+    elif len(parts) >= 2:
+        return parts[0]
+    return "general"
 
 
 def should_index(filepath: Path) -> bool:
