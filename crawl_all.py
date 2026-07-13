@@ -110,7 +110,8 @@ def should_crawl(url: str) -> bool:
 def url_to_filepath(url: str) -> Path:
     """Convert a URL to a local file path. Handles collisions and trailing slashes."""
     parsed = urllib.parse.urlparse(url)
-    path = parsed.path.strip('/')
+    # Keep the original path WITH trailing slash for marker matching
+    raw_path = parsed.path
 
     # Determine category and extract relative path after the category marker
     category = "other"
@@ -123,21 +124,23 @@ def url_to_filepath(url: str) -> Path:
     }
 
     for marker, cat in markers.items():
-        if marker in '/' + path:
-            idx = ('/' + path).find(marker)
-            relative = ('/' + path)[idx + len(marker):]
+        if marker in raw_path:
+            idx = raw_path.find(marker)
+            relative = raw_path[idx + len(marker):]
             category = cat
             break
+    else:
+        # No marker matched — fallback to last path segment
+        relative = raw_path.strip('/').split('/')[-1]
 
-    if not relative:
-        relative = path.split('/')[-1]
-
-    # FIX: Handle trailing slash (directory URLs) → index.md
+    # Clean up
     relative = relative.strip('/')
+
+    # Handle empty relative (directory index pages like /userguide/)
     if not relative:
         relative = "index"
 
-    # FIX: Ensure .md extension
+    # Ensure .md extension
     if relative.endswith('.html'):
         relative = relative[:-5] + '.md'
     elif not relative.endswith('.md'):
